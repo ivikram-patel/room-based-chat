@@ -60,11 +60,13 @@ function Join({ session }) {
             <h1>Rooms</h1>
             <p>Enter a room name. A room holds 2 people, and once two have joined nobody else can get in. Use a name that is hard to guess.</p>
             <form onSubmit={enter}>
-                {session ? (
+                <label>User Name<input value={name} onChange={(e) => setName(e.target.value)} maxLength={24} required autoFocus /></label>
+
+                {/* {session ? (
                     <p>You are {known || 'signed in'}.</p>
                 ) : (
                     <label>User Name<input value={name} onChange={(e) => setName(e.target.value)} maxLength={24} required autoFocus /></label>
-                )}
+                )} */}
                 <label>Password<input value={room} onChange={(e) => setRoom(e.target.value)} maxLength={40} placeholder="e.g. blue-kettle-7f3a" required /></label>
                 {err && <div className="error" role="alert">{err}</div>}
                 <button type="submit" disabled={busy || !clean(room) || (!session && !name.trim())}>Enter room</button>

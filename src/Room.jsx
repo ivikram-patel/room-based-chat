@@ -107,6 +107,50 @@ export default function Room({ roomId, me, myName }) {
 		return () => { alive = false; chRef.current = null; supabase.removeChannel(ch) }
 	}, [roomId])
 
+	// Heartbeat keeps the seat marked in use. On close, the seat is marked idle at once (best effort).
+	useEffect(() => {
+		let token = ''
+		const beat = () => {
+			supabase.rpc('touch_room', { rid: roomId }).then(() => { })
+			supabase.auth.getSession().then(({ data }) => { token = data.session?.access_token || token })
+		}
+		const bye = () => {
+			if (!token) return
+			fetch(`${import.meta.env.VITE_SUPABASE_URL}/rest/v1/rpc/release_room`, {
+				method: 'POST',
+				keepalive: true,
+				headers: { apikey: import.meta.env.VITE_SUPABASE_ANON_KEY, Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+				body: JSON.stringify({ rid: roomId }),
+			}).catch(() => { })
+		}
+		const clearOnClose = () => {
+			if (!token) return
+			fetch(`${import.meta.env.VITE_SUPABASE_URL}/rest/v1/rpc/clear_room`, {
+				method: 'POST',
+				keepalive: true,
+				headers: { apikey: import.meta.env.VITE_SUPABASE_ANON_KEY, Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+				body: JSON.stringify({ rid: roomId }),
+			}).then((response) => {
+				if (!response.ok) console.error('Could not clear chat on page close:', response.status)
+			}).catch((error) => console.error('Could not clear chat on page close:', error))
+		}
+		const vis = () => { if (!document.hidden) beat() }
+		beat()
+		const t = setInterval(beat, 30000)
+		document.addEventListener('visibilitychange', vis)
+		addEventListener('pageshow', beat)
+		addEventListener('pagehide', bye)
+		addEventListener('pagehide', clearOnClose)
+		return () => {
+			clearInterval(t)
+			document.removeEventListener('visibilitychange', vis)
+			removeEventListener('pageshow', beat)
+			removeEventListener('pagehide', bye)
+			removeEventListener('pagehide', clearOnClose)
+			bye()
+		}
+	}, [roomId])
+
 	useEffect(() => { endRef.current?.scrollIntoView({ block: 'end' }) }, [msgs])
 
 	const insert = async (fields) => {
