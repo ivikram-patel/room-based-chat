@@ -1,0 +1,175 @@
+import { useEffect, useRef, useState } from 'react'
+import { supabase } from './supabase.js'
+
+const BUCKET = 'chat-files'
+const MAX_MB = 5
+const KEEP_DAYS = 3 // keep in sync with the cron interval in supabase-v2.sql
+const canNotify = typeof Notification !== 'undefined'
+
+const merge = (a, b) => {
+	const m = new Map()
+		;[...a, ...b].forEach((x) => m.set(x.id, x))
+	return [...m.values()].sort((x, y) => x.id - y.id)
+}
+
+// Storage rows can't be safely deleted with SQL, so expired files are removed through the Storage API.
+async function sweep(roomId) {
+	const { data } = await supabase.storage.from(BUCKET).list(roomId, { limit: 200 })
+	const cutoff = Date.now() - KEEP_DAYS * 864e5
+	const old = (data || [])
+		.filter((f) => f.created_at && new Date(f.created_at).getTime() < cutoff)
+		.map((f) => `${roomId}/${f.name}`)
+	if (old.length) await supabase.storage.from(BUCKET).remove(old)
+}
+
+function Attachment({ m }) {
+	const [url, setUrl] = useState(null)
+	useEffect(() => {
+		supabase.storage.from(BUCKET).createSignedUrl(m.file_path, 3600).then(({ data }) => setUrl(data?.signedUrl || ''))
+	}, [m.file_path])
+	if (url === null) return <span className="file">Loading file…</span>
+	if (url === '') return <span className="file">File expired</span>
+	return m.file_type?.startsWith('image/') ? (
+		<a href={url} target="_blank" rel="noreferrer"><img className="pic" src={url} alt={m.file_name} /></a>
+	) : (
+		<a className="file" href={url} target="_blank" rel="noreferrer">{m.file_name}</a>
+	)
+}
+
+export default function Room({ roomId, me }) {
+	const [room, setRoom] = useState(null)
+	const [msgs, setMsgs] = useState([])
+	const [names, setNames] = useState({})
+	const [text, setText] = useState('')
+	const [reply, setReply] = useState(null)
+	const [err, setErr] = useState('')
+	const [live, setLive] = useState(false)
+	const [perm, setPerm] = useState(canNotify ? Notification.permission : 'unsupported')
+	const [copied, setCopied] = useState(false)
+	const namesRef = useRef({})
+	const endRef = useRef(null)
+	const fileRef = useRef(null)
+
+	const add = (m) => setMsgs((p) => merge(p, [m]))
+	const loadNames = async () => {
+		const { data } = await supabase.from('profiles').select('id,name')
+		const map = Object.fromEntries((data || []).map((p) => [p.id, p.name]))
+		namesRef.current = map
+		setNames(map)
+		return map
+	}
+
+	useEffect(() => {
+		let alive = true
+		setRoom(null); setMsgs([]); setReply(null); setErr('')
+
+		supabase.from('rooms').select('id,name,invite_code').eq('id', roomId).maybeSingle()
+			.then(({ data }) => alive && setRoom(data || false))
+		loadNames()
+
+		supabase.from('messages').select('*').eq('room_id', roomId)
+			.order('created_at', { ascending: false }).limit(100)
+			.then(({ data, error }) => {
+				if (!alive) return
+				if (error) return setErr('Could not load messages: ' + error.message)
+				setMsgs((p) => merge(p, data))
+			})
+		sweep(roomId)
+
+		const ch = supabase.channel('room:' + roomId)
+			.on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'messages', filter: `room_id=eq.${roomId}` },
+				async ({ new: m }) => {
+					let nm = namesRef.current
+					if (!nm[m.user_id]) nm = await loadNames()
+					add(m)
+					if (m.user_id !== me && document.hidden && canNotify && Notification.permission === 'granted')
+						new Notification(nm[m.user_id] || 'New message', { body: m.body || m.file_name || 'Sent a file' })
+				})
+			.subscribe((s) => alive && setLive(s === 'SUBSCRIBED'))
+		return () => { alive = false; supabase.removeChannel(ch) }
+	}, [roomId])
+
+	useEffect(() => { endRef.current?.scrollIntoView({ block: 'end' }) }, [msgs])
+
+	const insert = async (fields) => {
+		setErr('')
+		const { data, error } = await supabase.from('messages')
+			.insert({ room_id: roomId, reply_to: reply?.id ?? null, ...fields }).select().single()
+		if (error) { setErr('Not sent: ' + error.message); return false }
+		add(data); setReply(null)
+		return true
+	}
+	const send = async (e) => {
+		e.preventDefault()
+		const body = text.trim()
+		if (!body) return
+		setText('')
+		if (!(await insert({ body }))) setText(body)
+	}
+	const attach = async (e) => {
+		const f = e.target.files[0]
+		e.target.value = ''
+		if (!f) return
+		if (f.size > MAX_MB * 1048576) return setErr(`File is over ${MAX_MB} MB.`)
+		const path = `${roomId}/${crypto.randomUUID()}-${f.name.replace(/[^\w.-]+/g, '_')}`
+		const { error } = await supabase.storage.from(BUCKET).upload(path, f, { contentType: f.type || undefined })
+		if (error) return setErr('Upload failed: ' + error.message)
+		await insert({ file_path: path, file_name: f.name, file_type: f.type })
+	}
+
+	if (room === null) return <div className="center">Loading…</div>
+	if (room === false) return <div className="center">You are not a member of this room. <a href="#">Back to your rooms</a></div>
+
+	const byId = Object.fromEntries(msgs.map((m) => [m.id, m]))
+	const who = (id) => (id === me ? 'You' : names[id] || 'Someone')
+	const snippet = (m) => `${who(m.user_id)}: ${(m.body || m.file_name || '').slice(0, 80)}`
+
+	return (
+		<div className="room">
+			<header>
+				<div className="title">
+					<strong>{room.name}</strong>
+					<span className={'dot ' + (live ? 'live' : '')} />
+					<span className="state">{live ? 'Live' : 'Connecting'}</span>
+				</div>
+				<div className="actions">
+					<button className="ghost" onClick={() => { navigator.clipboard.writeText(room.invite_code); setCopied(true); setTimeout(() => setCopied(false), 1500) }}>
+						{copied ? 'Code copied' : 'Copy invite code'}
+					</button>
+					{perm === 'default' && <button className="ghost" onClick={async () => setPerm(await Notification.requestPermission())}>Enable notifications</button>}
+					<button className="ghost" onClick={() => (location.hash = '')}>Rooms</button>
+				</div>
+			</header>
+
+			<ol className="feed" aria-live="polite">
+				{msgs.length === 0 && <li className="empty">No messages yet. Say something.</li>}
+				{msgs.map((m) => (
+					<li key={m.id} className={m.user_id === me ? 'mine' : 'theirs'}>
+						<span className="meta">{who(m.user_id)} · {new Date(m.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
+						<div className="bubble">
+							{m.reply_to && <blockquote>{byId[m.reply_to] ? snippet(byId[m.reply_to]) : 'Earlier message'}</blockquote>}
+							{m.body && <p>{m.body}</p>}
+							{m.file_path && <Attachment m={m} />}
+						</div>
+						<button className="link" onClick={() => setReply(m)}>Reply</button>
+					</li>
+				))}
+				<div ref={endRef} />
+			</ol>
+
+			{err && <div className="error" role="alert">{err}</div>}
+			{reply && (
+				<div className="replybar">
+					<span>Replying to {snippet(reply)}</span>
+					<button className="link" onClick={() => setReply(null)}>Cancel</button>
+				</div>
+			)}
+			<form className="composer" onSubmit={send}>
+				<input ref={fileRef} type="file" hidden onChange={attach} />
+				<button type="button" className="ghost" onClick={() => fileRef.current.click()} aria-label="Attach file">Attach</button>
+				<input value={text} onChange={(e) => setText(e.target.value)} maxLength={2000} placeholder="Write a message" aria-label="Message" />
+				<button type="submit" disabled={!text.trim()}>Send</button>
+			</form>
+		</div>
+	)
+}
