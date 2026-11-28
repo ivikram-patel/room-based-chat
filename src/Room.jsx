@@ -6,6 +6,15 @@ const MAX_MB = 5
 const KEEP_DAYS = 3 // keep in sync with the cron interval in supabase-v2.sql
 const canNotify = typeof Notification !== 'undefined'
 
+// Android Chrome forbids new Notification(); it must go through a service worker.
+async function notify(title, body) {
+	try {
+		const reg = await navigator.serviceWorker?.getRegistration()
+		if (reg) return reg.showNotification(title, { body, tag: 'chat' })
+		new Notification(title, { body })
+	} catch { }
+}
+
 const merge = (a, b) => {
 	const m = new Map()
 		;[...a, ...b].forEach((x) => m.set(x.id, x))
@@ -36,7 +45,7 @@ function Attachment({ m }) {
 	)
 }
 
-export default function Room({ roomId, me }) {
+export default function Room({ roomId, me, myName }) {
 	const [room, setRoom] = useState(null)
 	const [msgs, setMsgs] = useState([])
 	const [names, setNames] = useState({})
@@ -45,10 +54,11 @@ export default function Room({ roomId, me }) {
 	const [err, setErr] = useState('')
 	const [live, setLive] = useState(false)
 	const [perm, setPerm] = useState(canNotify ? Notification.permission : 'unsupported')
-	const [copied, setCopied] = useState(false)
+	const [others, setOthers] = useState([])
 	const namesRef = useRef({})
 	const endRef = useRef(null)
 	const fileRef = useRef(null)
+	const chRef = useRef(null)
 
 	const add = (m) => setMsgs((p) => merge(p, [m]))
 	const loadNames = async () => {
@@ -61,12 +71,10 @@ export default function Room({ roomId, me }) {
 
 	useEffect(() => {
 		let alive = true
-		setRoom(null); setMsgs([]); setReply(null); setErr('')
-
+		setRoom(null); setMsgs([]); setReply(null); setErr(''); setOthers([])
 		supabase.from('rooms').select('id,name,invite_code').eq('id', roomId).maybeSingle()
 			.then(({ data }) => alive && setRoom(data || false))
 		loadNames()
-
 		supabase.from('messages').select('*').eq('room_id', roomId)
 			.order('created_at', { ascending: false }).limit(100)
 			.then(({ data, error }) => {
@@ -76,17 +84,27 @@ export default function Room({ roomId, me }) {
 			})
 		sweep(roomId)
 
-		const ch = supabase.channel('room:' + roomId)
+		const ch = supabase.channel('room:' + roomId, { config: { presence: { key: me } } })
+			.on('presence', { event: 'sync' }, () => {
+				const st = ch.presenceState()
+				setOthers(Object.entries(st).filter(([k]) => k !== me).map(([, v]) => v[0]?.name || 'Someone'))
+			})
 			.on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'messages', filter: `room_id=eq.${roomId}` },
 				async ({ new: m }) => {
 					let nm = namesRef.current
 					if (!nm[m.user_id]) nm = await loadNames()
 					add(m)
 					if (m.user_id !== me && document.hidden && canNotify && Notification.permission === 'granted')
-						new Notification(nm[m.user_id] || 'New message', { body: m.body || m.file_name || 'Sent a file' })
+						notify(nm[m.user_id] || 'New message', m.body || m.file_name || 'Sent a file')
 				})
-			.subscribe((s) => alive && setLive(s === 'SUBSCRIBED'))
-		return () => { alive = false; supabase.removeChannel(ch) }
+			.on('broadcast', { event: 'cleared' }, () => { setMsgs([]); setReply(null) })
+			.subscribe((s) => {
+				if (!alive) return
+				setLive(s === 'SUBSCRIBED')
+				if (s === 'SUBSCRIBED') ch.track({ name: myName })
+			})
+		chRef.current = ch
+		return () => { alive = false; chRef.current = null; supabase.removeChannel(ch) }
 	}, [roomId])
 
 	useEffect(() => { endRef.current?.scrollIntoView({ block: 'end' }) }, [msgs])
@@ -117,6 +135,20 @@ export default function Room({ roomId, me }) {
 		await insert({ file_path: path, file_name: f.name, file_type: f.type })
 	}
 
+	const clearChat = async () => {
+		if (!confirm('Delete every message and file in this room for both people? This cannot be undone.')) return
+		setErr('')
+		const { error } = await supabase.rpc('clear_room', { rid: roomId })
+		if (error) return setErr('Could not clear chat: ' + error.message)
+		const { data } = await supabase.storage.from(BUCKET).list(roomId, { limit: 1000 })
+		if (data?.length) {
+			const { error: fe } = await supabase.storage.from(BUCKET).remove(data.map((f) => `${roomId}/${f.name}`))
+			if (fe) setErr('Messages cleared, but some files could not be deleted: ' + fe.message)
+		}
+		setMsgs([]); setReply(null)
+		chRef.current?.send({ type: 'broadcast', event: 'cleared', payload: {} })
+	}
+
 	if (room === null) return <div className="center">Loading…</div>
 	if (room === false) return <div className="center">You are not a member of this room. <a href="#">Back to your rooms</a></div>
 
@@ -129,15 +161,13 @@ export default function Room({ roomId, me }) {
 			<header>
 				<div className="title">
 					<strong>{room.name}</strong>
-					<span className={'dot ' + (live ? 'live' : '')} />
-					<span className="state">{live ? 'Live' : 'Connecting'}</span>
+					<span className={'dot ' + (live && others.length ? 'live' : '')} />
+					<span className="state">{!live ? 'Connecting' : others.length ? others.join(', ') + ' is online' : 'Only you here'}</span>
 				</div>
 				<div className="actions">
-					<button className="ghost" onClick={() => { navigator.clipboard.writeText(room.invite_code); setCopied(true); setTimeout(() => setCopied(false), 1500) }}>
-						{copied ? 'Code copied' : 'Copy invite code'}
-					</button>
+					<button className="ghost" onClick={clearChat}>Clear chat</button>
 					{perm === 'default' && <button className="ghost" onClick={async () => setPerm(await Notification.requestPermission())}>Enable notifications</button>}
-					<button className="ghost" onClick={() => (location.hash = '')}>Rooms</button>
+					<button className="ghost" onClick={() => (location.hash = '')}>Leave</button>
 				</div>
 			</header>
 
