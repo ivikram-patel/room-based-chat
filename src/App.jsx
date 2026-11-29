@@ -13,11 +13,24 @@ function useSession() {
 }
 
 function useHash() {
-    const [h, setH] = useState(location.hash.slice(1))
+    const [h, setH] = useState(() => {
+        if (location.hash) history.replaceState(history.state, '', location.pathname + location.search)
+        return ''
+    })
     useEffect(() => {
         const f = () => setH(location.hash.slice(1))
+        const restore = (e) => {
+            if (e.persisted) {
+                history.replaceState(history.state, '', location.pathname + location.search)
+                setH('')
+            }
+        }
         addEventListener('hashchange', f)
-        return () => removeEventListener('hashchange', f)
+        addEventListener('pageshow', restore)
+        return () => {
+            removeEventListener('hashchange', f)
+            removeEventListener('pageshow', restore)
+        }
     }, [])
     return h
 }
@@ -25,9 +38,8 @@ function useHash() {
 const clean = (s) => s.trim().toLowerCase().replace(/[^a-z0-9-_]+/g, '-').slice(0, 40)
 
 function Join({ session }) {
-    const known = session?.user.user_metadata?.name
-    const [name, setName] = useState(localStorage.getItem('chat-name') || '')
-    const [room, setRoom] = useState(localStorage.getItem('chat-room') || '')
+    const [name, setName] = useState('')
+    const [room, setRoom] = useState('')
     const [err, setErr] = useState('')
     const [busy, setBusy] = useState(false)
 
@@ -42,12 +54,16 @@ function Join({ session }) {
                 setBusy(false)
                 return setErr(error.message + ' (In Supabase, turn on Allow anonymous sign-ins.)')
             }
-            localStorage.setItem('chat-name', name.trim())
+        } else {
+            const { error } = await supabase.auth.updateUser({ data: { name: name.trim() } })
+            if (error) {
+                setBusy(false)
+                return setErr(error.message)
+            }
         }
         const { data, error } = await supabase.rpc('enter_room', { room_name: r })
         setBusy(false)
         if (error) return setErr(error.message)
-        localStorage.setItem('chat-room', r)
         location.hash = data
     }
 
@@ -59,17 +75,11 @@ function Join({ session }) {
         <main className="join">
             <h1>Rooms</h1>
             <p>Enter a room name. A room holds 2 people, and once two have joined nobody else can get in. Use a name that is hard to guess.</p>
-            <form onSubmit={enter}>
-                <label>User Name<input value={name} onChange={(e) => setName(e.target.value)} maxLength={24} required autoFocus /></label>
-
-                {/* {session ? (
-                    <p>You are {known || 'signed in'}.</p>
-                ) : (
-                    <label>User Name<input value={name} onChange={(e) => setName(e.target.value)} maxLength={24} required autoFocus /></label>
-                )} */}
-                <label>Password<input value={room} onChange={(e) => setRoom(e.target.value)} maxLength={40} placeholder="e.g. blue-kettle-7f3a" required /></label>
+            <form onSubmit={enter} autoComplete="off">
+                <label>User Name<input value={name} onChange={(e) => setName(e.target.value)} maxLength={24} autoComplete="off" required autoFocus /></label>
+                <label>Password<input value={room} onChange={(e) => setRoom(e.target.value)} maxLength={40} autoComplete="off" placeholder="e.g. blue-kettle-7f3a" required /></label>
                 {err && <div className="error" role="alert">{err}</div>}
-                <button type="submit" disabled={busy || !clean(room) || (!session && !name.trim())}>Enter room</button>
+                <button type="submit" disabled={busy || !clean(room) || !name.trim()}>Enter room</button>
             </form>
             {session && <button className="ghost" onClick={reset}>Reset identity</button>}
         </main>
@@ -80,6 +90,6 @@ export default function App() {
     const session = useSession()
     const hash = useHash()
     if (session === undefined) return <div className="center">Loading…</div>
-    if (session && hash) return <Room roomId={hash} me={session.user.id} myName={session.user.user_metadata?.name || 'Someone'} />
+    if (session && hash) return <Room key={hash} roomId={hash} me={session.user.id} myName={session.user.user_metadata?.name || 'Someone'} token={session.access_token} />
     return <Join session={session} />
 }

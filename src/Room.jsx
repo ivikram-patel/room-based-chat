@@ -45,7 +45,7 @@ function Attachment({ m }) {
 	)
 }
 
-export default function Room({ roomId, me, myName }) {
+export default function Room({ roomId, me, myName, token }) {
 	const [room, setRoom] = useState(null)
 	const [msgs, setMsgs] = useState([])
 	const [names, setNames] = useState({})
@@ -55,10 +55,38 @@ export default function Room({ roomId, me, myName }) {
 	const [live, setLive] = useState(false)
 	const [perm, setPerm] = useState(canNotify ? Notification.permission : 'unsupported')
 	const [others, setOthers] = useState([])
+	const [ending, setEnding] = useState(false)
 	const namesRef = useRef({})
 	const endRef = useRef(null)
 	const fileRef = useRef(null)
 	const chRef = useRef(null)
+	const tokenRef = useRef(token)
+	const endingRef = useRef(false)
+	const clearedRef = useRef(false)
+	const closeSentRef = useRef(false)
+	tokenRef.current = token
+
+	const endChat = async () => {
+		if (endingRef.current) return
+		endingRef.current = true
+		setEnding(true)
+		setErr('')
+		const { error } = await supabase.rpc('clear_room', { rid: roomId })
+		if (error) {
+			endingRef.current = false
+			setEnding(false)
+			setErr('Could not end chat: ' + error.message)
+			return
+		}
+		clearedRef.current = true
+		try {
+			const status = await chRef.current?.send({ type: 'broadcast', event: 'ended', payload: {} })
+			if (status && status !== 'ok') console.error('Could not notify the other participant that the chat ended:', status)
+		} catch (error) {
+			console.error('Could not notify the other participant that the chat ended:', error)
+		}
+		location.hash = ''
+	}
 
 	const add = (m) => setMsgs((p) => merge(p, [m]))
 	const loadNames = async () => {
@@ -71,6 +99,7 @@ export default function Room({ roomId, me, myName }) {
 
 	useEffect(() => {
 		let alive = true
+		let hadOther = false
 		setRoom(null); setMsgs([]); setReply(null); setErr(''); setOthers([])
 		supabase.from('rooms').select('id,name,invite_code').eq('id', roomId).maybeSingle()
 			.then(({ data }) => alive && setRoom(data || false))
@@ -87,7 +116,10 @@ export default function Room({ roomId, me, myName }) {
 		const ch = supabase.channel('room:' + roomId, { config: { presence: { key: me } } })
 			.on('presence', { event: 'sync' }, () => {
 				const st = ch.presenceState()
-				setOthers(Object.entries(st).filter(([k]) => k !== me).map(([, v]) => v[0]?.name || 'Someone'))
+				const online = Object.entries(st).filter(([k]) => k !== me).map(([, v]) => v[0]?.name || 'Someone')
+				setOthers(online)
+				if (hadOther && !online.length) endChat()
+				hadOther = online.length > 0
 			})
 			.on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'messages', filter: `room_id=eq.${roomId}` },
 				async ({ new: m }) => {
@@ -98,6 +130,11 @@ export default function Room({ roomId, me, myName }) {
 						notify(nm[m.user_id] || 'New message', m.body || m.file_name || 'Sent a file')
 				})
 			.on('broadcast', { event: 'cleared' }, () => { setMsgs([]); setReply(null) })
+			.on('broadcast', { event: 'ended' }, () => {
+				endingRef.current = true
+				clearedRef.current = true
+				location.hash = ''
+			})
 			.subscribe((s) => {
 				if (!alive) return
 				setLive(s === 'SUBSCRIBED')
@@ -107,47 +144,47 @@ export default function Room({ roomId, me, myName }) {
 		return () => { alive = false; chRef.current = null; supabase.removeChannel(ch) }
 	}, [roomId])
 
-	// Heartbeat keeps the seat marked in use. On close, the seat is marked idle at once (best effort).
+	// Browsers may interrupt pagehide requests; presence provides a fallback while the other participant is connected.
 	useEffect(() => {
-		let token = ''
 		const beat = () => {
 			supabase.rpc('touch_room', { rid: roomId }).then(() => { })
-			supabase.auth.getSession().then(({ data }) => { token = data.session?.access_token || token })
 		}
-		const bye = () => {
-			if (!token) return
-			fetch(`${import.meta.env.VITE_SUPABASE_URL}/rest/v1/rpc/release_room`, {
+		const request = (rpc) => {
+			if (!tokenRef.current) {
+				console.error(`Could not ${rpc}: missing session token`)
+				return
+			}
+			return fetch(`${import.meta.env.VITE_SUPABASE_URL}/rest/v1/rpc/${rpc}`, {
 				method: 'POST',
 				keepalive: true,
-				headers: { apikey: import.meta.env.VITE_SUPABASE_ANON_KEY, Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
-				body: JSON.stringify({ rid: roomId }),
-			}).catch(() => { })
-		}
-		const clearOnClose = () => {
-			if (!token) return
-			fetch(`${import.meta.env.VITE_SUPABASE_URL}/rest/v1/rpc/clear_room`, {
-				method: 'POST',
-				keepalive: true,
-				headers: { apikey: import.meta.env.VITE_SUPABASE_ANON_KEY, Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+				headers: { apikey: import.meta.env.VITE_SUPABASE_ANON_KEY, Authorization: 'Bearer ' + tokenRef.current, 'Content-Type': 'application/json' },
 				body: JSON.stringify({ rid: roomId }),
 			}).then((response) => {
-				if (!response.ok) console.error('Could not clear chat on page close:', response.status)
-			}).catch((error) => console.error('Could not clear chat on page close:', error))
+				if (!response.ok) console.error(`Could not ${rpc}:`, response.status)
+			}).catch((error) => console.error(`Could not ${rpc}:`, error))
+		}
+		const close = () => {
+			if (closeSentRef.current) return
+			closeSentRef.current = true
+			if (!clearedRef.current) {
+				const clearing = request('clear_room')
+				if (clearing) clearing.then(() => request('release_room'))
+			} else {
+				request('release_room')
+			}
 		}
 		const vis = () => { if (!document.hidden) beat() }
 		beat()
 		const t = setInterval(beat, 30000)
 		document.addEventListener('visibilitychange', vis)
 		addEventListener('pageshow', beat)
-		addEventListener('pagehide', bye)
-		addEventListener('pagehide', clearOnClose)
+		addEventListener('pagehide', close)
 		return () => {
 			clearInterval(t)
 			document.removeEventListener('visibilitychange', vis)
 			removeEventListener('pageshow', beat)
-			removeEventListener('pagehide', bye)
-			removeEventListener('pagehide', clearOnClose)
-			bye()
+			removeEventListener('pagehide', close)
+			close()
 		}
 	}, [roomId])
 
@@ -209,9 +246,9 @@ export default function Room({ roomId, me, myName }) {
 					<span className="state">{!live ? 'Connecting' : others.length ? others.join(', ') + ' is online' : 'Only you here'}</span>
 				</div>
 				<div className="actions">
-					<button className="ghost" onClick={clearChat}>Clear chat</button>
+					<button className="ghost" onClick={clearChat} disabled={ending}>Clear chat</button>
 					{perm === 'default' && <button className="ghost" onClick={async () => setPerm(await Notification.requestPermission())}>Enable notifications</button>}
-					<button className="ghost" onClick={() => (location.hash = '')}>Leave</button>
+					<button className="ghost" onClick={endChat} disabled={ending}>Leave</button>
 				</div>
 			</header>
 
@@ -240,9 +277,9 @@ export default function Room({ roomId, me, myName }) {
 			)}
 			<form className="composer" onSubmit={send}>
 				<input ref={fileRef} type="file" hidden onChange={attach} />
-				<button type="button" className="ghost" onClick={() => fileRef.current.click()} aria-label="Attach file">Attach</button>
-				<input value={text} onChange={(e) => setText(e.target.value)} maxLength={2000} placeholder="Write a message" aria-label="Message" />
-				<button type="submit" disabled={!text.trim()}>Send</button>
+				<button type="button" className="ghost" onClick={() => fileRef.current.click()} aria-label="Attach file" disabled={ending}>Attach</button>
+				<input value={text} onChange={(e) => setText(e.target.value)} maxLength={2000} placeholder="Write a message" aria-label="Message" disabled={ending} />
+				<button type="submit" disabled={ending || !text.trim()}>Send</button>
 			</form>
 		</div>
 	)
